@@ -6,6 +6,8 @@ from pathlib import Path
 
 from lxml import etree
 
+from flybraingpt.models import JatsRecord
+
 JATS_NS = {"jats": "http://jats.nlm.nih.gov"}
 
 
@@ -21,8 +23,11 @@ def _text(el) -> str:
     return " ".join("".join(el.itertext()).split())
 
 
-def parse_jats(path: Path | str) -> dict:
-    """Return pmcid, title, abstract, body, has_body from a JATS or pmc-articleset file."""
+def parse_jats(path: Path | str) -> JatsRecord:
+    """Parse a JATS or pmc-articleset file into a validated ``JatsRecord``.
+
+    Raises ``pydantic.ValidationError`` if the XML carries a malformed PMC ID or DOI.
+    """
     path = Path(path)
     root = etree.parse(str(path)).getroot()
     article = root
@@ -53,17 +58,15 @@ def parse_jats(path: Path | str) -> dict:
             abstract_bits.append(t)
     abstract = " ".join(abstract_bits)
 
-    body_el = article.find(".//{*}body")
-    body = _text(body_el)
-    return {
-        "pmcid": pmcid,
-        "doi": doi,
-        "title": title,
-        "abstract": abstract,
-        "body": body,
-        "has_body": bool(body_el is not None and body),
-        "source_path": str(path),
-    }
+    body = _text(article.find(".//{*}body"))
+    return JatsRecord(
+        pmcid=pmcid,
+        doi=doi,
+        title=title,
+        abstract=abstract,
+        body=body,
+        source_path=str(path),
+    )
 
 
 def looks_like_jats(raw: bytes) -> bool:
