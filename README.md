@@ -57,7 +57,26 @@ uv run pre-commit run --all-files  # check everything by hand
 
 CI runs `uv sync --locked`, the same hooks, a full-history gitleaks scan, and pytest, so skipping hooks locally with `--no-verify` still fails the PR. After `uv run pre-commit autoupdate`, set the matching `ruff==` pin in `pyproject.toml` and run `uv lock`.
 
-NCBI asks for ≤ 3 EFetch requests/second without an API key. Set `NCBI_API_KEY` if you have one.
+NCBI asks for ≤ 3 EFetch requests/second without an API key. Configure the build with environment variables, or put them in a gitignored `.env` at the repo root:
+
+```bash
+NCBI_EMAIL=you@example.org   # sent to NCBI with every request
+NCBI_API_KEY=...             # optional; sent in the POST body, never in a URL or log
+NCBI_SLEEP_S=0.35            # optional; pause between EFetch calls (--sleep overrides it)
+```
+
+### Data models (Pydantic)
+
+`flybraingpt/models.py` defines validated, immutable records for every piece of data that crosses a boundary:
+
+| Model | Validates |
+|---|---|
+| `JatsRecord` | One parsed article (`parse_jats` output). PMC IDs normalised to `PMC<digits>`; DOIs lowercased, `https://doi.org/` / `doi:` prefixes stripped |
+| `CorpusRow` | One `corpus.parquet` row. Cross-field rules: `has_body` matches `body`, rows with XML carry a SHA-256, missing-XML rows carry no content. Field order = parquet column order |
+| `CorpusManifestRow`, `GreyDropRow`, `NoBodyDropRow` | Rows of the committed manifests; `load_manifest(path, Model)` names the file and line of any bad row |
+| `NcbiSettings` | `NCBI_*` settings; the API key is a `SecretStr`, masked in reprs and dumps |
+
+A file with a malformed ID is logged as `INVALID` and skipped, so one bad article cannot abort a long fetch.
 
 Landayan et al. 2021 (*eLife*) is the CI fixture: DOI `10.7554/eLife.66286`, **PMC8139827**, PMID **34018925**.
 
@@ -85,6 +104,7 @@ Landayan et al. 2021 (*eLife*) is the CI fixture: DOI `10.7554/eLife.66286`, **P
 
 ```
 manifests/          # committed: PMCID list, SHA256, DOI, OA, has_body, drop lists
+flybraingpt/        # committed: JATS parser, drop lists, Pydantic models
 scripts/            # committed: build_corpus.py
 tests/fixtures/     # committed: one OA JATS fixture (Landayan 2021)
 data/               # gitignored: local XML + parquet

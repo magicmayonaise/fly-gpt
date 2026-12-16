@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import sys
 import time
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import requests
+from pydantic import ValidationError
 
 # Allow `python scripts/build_corpus.py` without install
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,10 +20,16 @@ if str(ROOT) not in sys.path:
 
 from flybraingpt.drops import filter_pmcids, load_doi_set, load_pmcid_set  # noqa: E402
 from flybraingpt.jats import looks_like_jats, parse_jats  # noqa: E402
+from flybraingpt.models import CorpusRow, NcbiSettings  # noqa: E402
 
 EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-TOOL = "flybraingpt"
-EMAIL = os.environ.get("NCBI_EMAIL", "dlandayan@ucmerced.edu")
+
+_ARROW_TYPES: dict[object, pa.DataType] = {str: pa.large_string(), bool: pa.bool_()}
+# Typed parquet schema derived from CorpusRow, so even an empty corpus keeps real
+# column types instead of Arrow `null`.
+CORPUS_SCHEMA = pa.schema(
+    [(name, _ARROW_TYPES[field.annotation]) for name, field in CorpusRow.model_fields.items()]
+)
 
 
 def load_pmcids(path: Path) -> list[str]:
@@ -46,17 +53,21 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def efetch_jats(pmcid_num: str, dest: Path, session: requests.Session) -> None:
+def efetch_jats(
+    pmcid_num: str, dest: Path, session: requests.Session, settings: NcbiSettings
+) -> None:
     params = {
         "db": "pmc",
         "id": pmcid_num,
         "retmode": "xml",
-        "tool": TOOL,
-        "email": EMAIL,
+        "tool": settings.tool,
+        "email": settings.email,
     }
-    if os.environ.get("NCBI_API_KEY"):
-        params["api_key"] = os.environ["NCBI_API_KEY"]
-    r = session.get(EFETCH, params=params, timeout=90)
+    if settings.api_key is not None:
+        params["api_key"] = settings.api_key.get_secret_value()
+    # POST keeps the API key out of the URL, which requests echoes into
+    # HTTPError / ConnectionError messages and urllib3 debug logs.
+    r = session.post(EFETCH, data=params, timeout=90)
     r.raise_for_status()
     if not looks_like_jats(r.content):
         raise ValueError(f"PMC{pmcid_num}: response is not JATS")
@@ -70,13 +81,13 @@ def build(
     out_parquet: Path,
     fetch: bool,
     drop_no_body: bool,
-    sleep_s: float,
+    settings: NcbiSettings,
     dropped_pmcids: set[str] | None = None,
     dropped_dois: set[str] | None = None,
 ) -> pd.DataFrame:
     session = requests.Session()
-    session.headers.update({"User-Agent": f"{TOOL}/0.1 (mailto:{EMAIL})"})
-    rows = []
+    session.headers.update({"User-Agent": f"{settings.tool}/0.1 (mailto:{settings.email})"})
+    rows: list[CorpusRow] = []
     ids = filter_pmcids(load_pmcids(pmcids_path), dropped_pmcids or set())
     ids = [i[3:] if i.startswith("PMC") else i for i in ids]
     dropped_dois = {d.lower() for d in (dropped_dois or set())}
@@ -84,43 +95,40 @@ def build(
     for i, num in enumerate(ids, 1):
         dest = xml_dir / f"PMC{num}.xml"
         if fetch and not dest.exists():
-            efetch_jats(num, dest, session)
-            time.sleep(sleep_s)
+            efetch_jats(num, dest, session, settings)
+            time.sleep(settings.sleep_s)
         if not dest.exists():
-            rows.append(
-                {
-                    "pmcid": f"PMC{num}",
-                    "doi": "",
-                    "title": "",
-                    "abstract": "",
-                    "body": "",
-                    "has_body": False,
-                    "sha256": "",
-                    "missing_xml": True,
-                }
-            )
+            rows.append(CorpusRow.missing(num))
             print(f"[{i}/{len(ids)}] MISSING PMC{num}", flush=True)
             continue
-        rec = parse_jats(dest)
-        doi = (rec.get("doi") or "").lower()
-        if doi and doi in dropped_dois:
-            print(f"[{i}/{len(ids)}] GREY-DOI skip {rec['pmcid']} {doi}", flush=True)
+        try:
+            rec = parse_jats(dest)
+            if rec.doi and rec.doi in dropped_dois:
+                print(f"[{i}/{len(ids)}] GREY-DOI skip {rec.pmcid} {rec.doi}", flush=True)
+                continue
+            row = CorpusRow.from_record(rec, sha256=sha256_file(dest), fallback_pmcid=f"PMC{num}")
+        except ValidationError as err:
+            # One malformed file must not abort a long fetch; it is cached on disk,
+            # so a crash here would repeat on every rerun.
+            print(f"[{i}/{len(ids)}] INVALID PMC{num}: {_summarise(err)}", flush=True)
             continue
-        rec["sha256"] = sha256_file(dest)
-        rec["missing_xml"] = False
-        rec.pop("source_path", None)
-        rows.append(rec)
-        print(
-            f"[{i}/{len(ids)}] {'BODY' if rec['has_body'] else 'NO-BODY'} "
-            f"{rec['pmcid']} {rec.get('title', '')[:50]}",
-            flush=True,
-        )
-    df = pd.DataFrame(rows)
+        rows.append(row)
+        status = "BODY" if row.has_body else "NO-BODY"
+        print(f"[{i}/{len(ids)}] {status} {row.pmcid} {row.title[:50]}", flush=True)
+    # Explicit columns keep the schema even when every ID was dropped.
+    df = pd.DataFrame([r.model_dump() for r in rows], columns=list(CorpusRow.model_fields))
     if drop_no_body:
-        df = df[df["has_body"]].copy()
+        # .loc + astype(bool): on an empty frame the column is object dtype, and
+        # df[mask] would read it as a list of column labels and drop every column.
+        df = df.loc[df["has_body"].astype(bool)].copy()
     out_parquet.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out_parquet, index=False)
+    df.to_parquet(out_parquet, index=False, schema=CORPUS_SCHEMA)
     return df
+
+
+def _summarise(err: ValidationError) -> str:
+    """One line per field, without echoing whole input values."""
+    return "; ".join(f"{'.'.join(map(str, e['loc'])) or 'row'}: {e['msg']}" for e in err.errors())
 
 
 def main() -> None:
@@ -130,7 +138,12 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--fetch", action="store_true", help="EFetch missing XML files")
     p.add_argument("--keep-empty-body", action="store_true")
-    p.add_argument("--sleep", type=float, default=0.35)
+    p.add_argument(
+        "--sleep",
+        type=float,
+        default=None,
+        help="Seconds between EFetch calls (default: NCBI_SLEEP_S or 0.35)",
+    )
     p.add_argument(
         "--drop-pmcids",
         type=Path,
@@ -144,6 +157,11 @@ def main() -> None:
         help="CSV of grey-list DOIs to hard-drop (mosquito/mammal/mouse/hypothalamic)",
     )
     args = p.parse_args()
+    overrides = {} if args.sleep is None else {"sleep_s": args.sleep}
+    try:
+        settings = NcbiSettings(_env_file=ROOT / ".env", **overrides)
+    except ValidationError as err:
+        p.error(f"invalid NCBI settings: {_summarise(err)}")
     dropped_pmcids = load_pmcid_set(args.drop_pmcids) if args.drop_pmcids.exists() else set()
     dropped_dois = load_doi_set(args.drop_dois) if args.drop_dois.exists() else set()
     df = build(
@@ -152,7 +170,7 @@ def main() -> None:
         args.out,
         fetch=args.fetch,
         drop_no_body=not args.keep_empty_body,
-        sleep_s=args.sleep,
+        settings=settings,
         dropped_pmcids=dropped_pmcids,
         dropped_dois=dropped_dois,
     )
