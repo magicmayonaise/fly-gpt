@@ -1,0 +1,17 @@
+# Intent
+
+## Problem
+
+What is hard today, and for whom?
+
+## Hypothesis
+
+What do you expect to be true, and what result would prove you wrong?
+
+## Success
+
+Which metric, on which data, by how much?
+
+## Not in scope
+
+What will you deliberately not do?
